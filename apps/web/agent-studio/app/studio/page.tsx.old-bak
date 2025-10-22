@@ -1,0 +1,498 @@
+"use client";
+import { useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import Nav from "../components/nav";
+import { Section, Label, Input, Textarea, Button, type ButtonProps } from "../components/ui";
+import { Tooltip } from "../components/tooltip";
+import { Agent, apiFetch } from "../lib/api";
+
+type UploadedFile = {
+  name: string;
+  sha: string;
+};
+
+export default function StudioPage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const editId = searchParams.get("edit");
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  // Form state
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [model, setModel] = useState("mistral:7b-instruct");
+  const [attitude, setAttitude] = useState(0);
+  const [citationMode, setCitationMode] = useState<"strict" | "required" | "relaxed">("strict");
+  const [formErrors, setFormErrors] = useState<{[key: string]: string}>({});
+
+  // Advanced settings
+  const [topK, setTopK] = useState(4);
+  const [minScore, setMinScore] = useState(0.2);
+  const [maxCtx, setMaxCtx] = useState(6000);
+
+  // File state
+  const [files, setFiles] = useState<File[]>([]);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
+  const [currentAgentId, setCurrentAgentId] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
+  const [lastLog, setLastLog] = useState<string | null>(null);
+
+  // Load existing agent
+  useEffect(() => {
+    async function load() {
+      try {
+        const agent = await apiFetch(`/agents/${editId}`);
+        setName(agent.name);
+        setDescription(agent.description || "");
+        setModel(agent.model_name);
+        setTopK(agent.top_k);
+        setMinScore(agent.min_score);
+        setMaxCtx(agent.max_ctx_chars);
+        if (agent.tone) {
+          setAttitude(agent.tone === "enthusiastic" ? 50 : agent.tone === "terse" ? -50 : 0);
+        }
+        setCitationMode(agent.require_citations ? "strict" : "relaxed");
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    if (editId) load();
+  }, [editId]);
+
+  // File handlers
+  const onPickFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = Array.from(e.target.files || []);
+    const pdfs = f.filter(file => file.type === "application/pdf" || file.name.endsWith(".pdf"));
+    setFiles(prev => [...prev, ...pdfs]);
+    if (fileInput.current) fileInput.current.value = "";
+  };
+
+  const removeFile = (name: string) => setFiles(prev => prev.filter(f => f.name !== name));
+
+  const validateForm = () => {
+    const errors: {[key: string]: string} = {};
+    if (!name.trim()) errors.name = "Name is required";
+    if (!description.trim()) errors.description = "Purpose is required";
+    setFormErrors(errors);
+    return Object.keys(errors).length === 0;
+  };
+
+  const createAgent = async () => {
+    if (!validateForm()) return;
+    
+    setUploading(true);
+    try {
+      // 1) Create/update agent
+      const tone = attitude > 40 ? "enthusiastic" : attitude < -40 ? "terse" : "neutral";
+      const body = {
+        name,
+        description,
+        model_name: model,
+        top_k: topK,
+        min_score: minScore,
+        max_ctx_chars: maxCtx,
+        tone,
+        require_citations: citationMode !== 'relaxed',
+        system_prompt: `You are an on-call RAG agent. Tone: ${tone}. ${
+          citationMode === "strict"
+            ? "Every claim must have an inline citation [#] tied to retrieved sources."
+            : citationMode === "required"
+            ? "Include citations for factual claims and numbers."
+            : "Citations helpful but not mandatory."
+        } Refuse unsupported claims.`,
+      };
+
+      const method = editId ? "PUT" : "POST";
+      const path = editId ? `/agents/${editId}` : "/agents";
+      const data = await apiFetch(path, {
+        method,
+        body: JSON.stringify(body),
+      });
+
+      const id = data.id || data.agent_id;
+      if (!id) throw new Error("No agent id returned");
+
+            // 2) Upload PDFs
+      if (files.length) {
+        setProgress("Uploading files...");
+        const successfulUploads = [];
+        
+        for (const f of files) {
+          try {
+            setLastLog(`Uploading ${f.name}...`);
+            const form = new FormData();
+            // Use "file" as the exact form field name expected by the API
+            form.append("file", f);
+            const result = await apiFetch(`/agents/${id}/upload`, { 
+              method: "POST", 
+              body: form,
+              headers: {} // Empty headers to let browser set correct multipart/form-data
+            });
+            successfulUploads.push({ 
+              name: f.name,
+              sha: result.sha 
+            });
+          } catch (e) {
+            console.error(`Failed to upload ${f.name}:`, e);
+            setLastLog(`Error uploading ${f.name}`);
+          }
+        }
+
+        // Update UI state after all uploads
+        setFiles([]); // Clear selected files
+        setUploadedFiles(prev => [...prev, ...successfulUploads]);
+        setUploading(false);
+        if (successfulUploads.length > 0) {
+          setProgress("Please review and approve files below");
+        } else {
+          router.push(`/models/${id}`);
+        }
+    } catch (e: any) {
+      setProgress(null);
+      setLastLog(`Error: ${e.message || String(e)}`);
+      alert(e.message || String(e));
+      setUploading(false);
+    }
+  };
+
+  const approveFiles = async (shas: string[]) => {
+    if (!editId) return;
+    setProcessing(true);
+    try {
+      // Approve selected files
+      await apiFetch(`/agents/${editId}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ shas })
+      });
+
+      // Start processing
+      await apiFetch(`/agents/${editId}/process`, { method: "POST" });
+      
+      // Poll status
+      const start = Date.now();
+      while (Date.now() - start < 30000) {
+        const s = await apiFetch(`/agents/${editId}/status`);
+        setProgress(`Processing: ${s.indexed} files processed...`);
+        if (s.indexed > 0) break;
+        await new Promise(res => setTimeout(res, 1000));
+      }
+
+      // Done! Remove approved files and redirect if all done
+      setUploadedFiles(prev => prev.filter(f => !shas.includes(f.sha)));
+      if (uploadedFiles.length === 0) {
+        router.push(`/models/${editId}`);
+      }
+    } catch (e: any) {
+      setProgress(null);
+      setLastLog(`Error: ${e.message || String(e)}`);
+      alert(e.message || String(e));
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-neutral-50 to-neutral-100 dark:from-neutral-950 dark:to-neutral-900 text-neutral-900 dark:text-neutral-100">
+      <Nav />
+      <main className="max-w-6xl mx-auto px-4 py-8">
+        <div className="mb-8">
+          <h1 className="text-2xl font-semibold tracking-tight">{editId ? "Edit Model" : "Create Model"}</h1>
+          <p className="text-sm text-neutral-500">Configure your model and upload training documents</p>
+        </div>
+
+        <div className="space-y-6">
+          {/* Basic Settings */}
+          <Section title="1) Model Settings" subtitle="Configure your AI model's behavior and capabilities">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <Label>Name</Label>
+                  <Tooltip tip="A descriptive name for your AI model">
+                    <span className="text-neutral-500">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <Input 
+                  value={name} 
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (e.target.value) setFormErrors({...formErrors, name: ""});
+                  }} 
+                  placeholder="e.g., Research Assistant, Document Analyzer" 
+                  required
+                />
+                {formErrors.name && <p className="text-red-500 text-xs mt-1">{formErrors.name}</p>}
+              </div>
+              
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <Label>AI Engine</Label>
+                  <Tooltip tip="Choose the AI model that will power your assistant. Larger models may be more capable but slower.">
+                    <span className="text-neutral-500">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <select
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  className="w-full rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white/70 dark:bg-neutral-800 px-3 py-2 text-sm"
+                >
+                  <option value="mistral:7b-instruct">Mistral (Balanced)</option>
+                  <option value="llama3.2:3b-instruct">Llama (Fast)</option>
+                </select>
+              </div>
+
+              <div className="md:col-span-2">
+                <div className="flex items-center gap-2 mb-1">
+                  <Label>Purpose</Label>
+                  <Tooltip tip="Describe what this AI will help with. This helps users understand its capabilities.">
+                    <span className="text-neutral-500">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <Textarea 
+                  rows={2} 
+                  value={description} 
+                  onChange={(e) => {
+                    setDescription(e.target.value);
+                    if (e.target.value) setFormErrors({...formErrors, description: ""});
+                  }} 
+                  placeholder="e.g., Analyzes research papers and provides insights with citations"
+                  required
+                />
+                {formErrors.description && <p className="text-red-500 text-xs mt-1">{formErrors.description}</p>}
+              </div>
+
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <Label>Communication Style</Label>
+                  <Tooltip tip="Adjust how formal or casual the AI should be in its responses">
+                    <span className="text-neutral-500">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-neutral-500">Formal</span>
+                  <input
+                    type="range"
+                    min={-100}
+                    max={100}
+                    value={attitude}
+                    onChange={(e) => setAttitude(parseInt(e.target.value))}
+                    className="w-full"
+                  />
+                  <span className="text-xs text-neutral-500">Casual</span>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <Label>Source References</Label>
+                  <Tooltip tip="Control how strictly the AI must cite its sources: Strict (every claim needs a source), Required (major points need sources), or Relaxed (optional citations)">
+                    <span className="text-neutral-500">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <div className="flex items-center gap-3 mt-1 text-sm">
+                  {(["strict", "required", "relaxed"] as const).map((m) => (
+                    <label key={m} className="inline-flex items-center gap-2">
+                      <input
+                        type="radio"
+                        checked={citationMode === m}
+                        onChange={() => setCitationMode(m)}
+                      />
+                      {m.charAt(0).toUpperCase() + m.slice(1)}
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* Advanced Settings */}
+              <div className="md:col-span-2 border-t border-neutral-200 dark:border-neutral-800 pt-4 mt-4">
+                <details className="text-sm">
+                  <summary className="font-medium mb-4 cursor-pointer">Advanced Settings</summary>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pl-4">
+                    <div>
+                      <div className="flex items-center gap-2 mb-1">
+                        <Label>Sources to Consider</Label>
+                        <Tooltip tip="How many relevant document sections should be used for each response. More sources = more context but slower responses.">
+                          <span className="text-neutral-500">ⓘ</span>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={8}
+                        value={topK}
+                        onChange={(e) => setTopK(parseInt(e.target.value))}
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 mb-1">
+                        <Label>Relevance Threshold</Label>
+                        <Tooltip tip="How closely a source must match the question to be used (0-1). Higher = stricter matching.">
+                          <span className="text-neutral-500">ⓘ</span>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={1}
+                        value={minScore}
+                        onChange={(e) => setMinScore(parseFloat(e.target.value))}
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 mb-1">
+                        <Label>Context Length</Label>
+                        <Tooltip tip="Maximum characters from sources to include. More context = better responses but slower processing.">
+                          <span className="text-neutral-500">ⓘ</span>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        type="number"
+                        min={1000}
+                        max={16000}
+                        value={maxCtx}
+                        onChange={(e) => setMaxCtx(parseInt(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </Section>
+
+          {/* File Upload */}
+          <Section title="2) Add Training Materials" subtitle="Upload PDF documents that your AI will learn from">
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const dropped = Array.from(e.dataTransfer.files || []);
+                const pdfs = dropped.filter((f) => f.type === "application/pdf" || f.name.endsWith(".pdf"));
+                setFiles((prev) => [...prev, ...pdfs]);
+              }}
+              className="rounded-2xl border-2 border-dashed border-neutral-300 dark:border-neutral-700 p-8 text-center"
+            >
+              <p className="text-sm text-neutral-500 mb-3">Drag & drop PDFs here</p>
+              <input
+                ref={fileInput}
+                type="file"
+                accept="application/pdf"
+                multiple
+                onChange={onPickFiles}
+                className="hidden"
+                id="filepick"
+              />
+              <label htmlFor="filepick">
+                <span className="cursor-pointer inline-flex items-center rounded-xl border border-neutral-300 dark:border-neutral-700 px-4 py-2 text-sm bg-white/70 dark:bg-neutral-900">
+                  Choose Files
+                </span>
+              </label>
+            </div>
+
+            {files.length > 0 && (
+              <div className="mt-4 space-y-2">
+                <div className="text-xs text-neutral-500">Selected: {files.length} file(s)</div>
+                <div className="max-h-48 overflow-auto rounded-xl border border-neutral-200 dark:border-neutral-800">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="bg-neutral-50 dark:bg-neutral-900/60 text-neutral-500">
+                        <th className="text-left p-2">Name</th>
+                        <th className="text-left p-2">Size</th>
+                        <th className="p-2" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {files.map((f) => (
+                        <tr key={f.name} className="border-t border-neutral-100 dark:border-neutral-800">
+                          <td className="p-2 truncate max-w-[32ch]" title={f.name}>
+                            {f.name}
+                          </td>
+                          <td className="p-2 text-neutral-500">
+                            {(f.size / 1024 / 1024).toFixed(2)} MB
+                          </td>
+                          <td className="p-2 text-right">
+                            <button
+                              onClick={() => removeFile(f.name)}
+                              className="px-3 py-1 text-sm border border-neutral-300 dark:border-neutral-700 rounded-lg hover:bg-white/50 dark:hover:bg-neutral-800/50"
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </Section>
+
+          {/* File Approval */}
+          {uploadedFiles.length > 0 && (
+            <Section title="3) Review Materials" subtitle="Approve documents before processing">
+              <div className="space-y-4">
+                <div className="max-h-48 overflow-auto rounded-xl border border-neutral-200 dark:border-neutral-800">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="bg-neutral-50 dark:bg-neutral-900/60 text-neutral-500">
+                        <th className="text-left p-2">Document Name</th>
+                        <th className="p-2">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {uploadedFiles.map((f) => (
+                        <tr key={f.sha} className="border-t border-neutral-100 dark:border-neutral-800">
+                          <td className="p-2 truncate max-w-[32ch]" title={f.name}>
+                            {f.name}
+                          </td>
+                          <td className="p-2 text-right">
+                            <div className="flex justify-end gap-2">
+                              <Button
+                                variant="danger"
+                                onClick={() => setUploadedFiles(prev => prev.filter(u => u.sha !== f.sha))}
+                              >
+                                Reject
+                              </Button>
+                              <Button
+                                variant="primary"
+                                onClick={() => approveFiles([f.sha])}
+                                loading={processing}
+                              >
+                                Approve
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {uploadedFiles.length > 1 && (
+                  <div className="flex justify-end">
+                    <Button
+                      onClick={() => approveFiles(uploadedFiles.map(f => f.sha))}
+                      loading={processing}
+                    >
+                      Approve All ({uploadedFiles.length})
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </Section>
+          )}
+
+          {/* Actions */}
+          <div className="flex items-center gap-4">
+            <Button onClick={createAgent} loading={uploading}>
+              {editId ? "Save Changes" : "Create Model"}
+            </Button>
+            {(progress || lastLog) && (
+              <span className="text-sm text-neutral-500">{progress || lastLog}</span>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
