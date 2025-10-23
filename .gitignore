@@ -1,0 +1,10 @@
+# node
+node_modules
+.next
+# python
+__pycache__/
+.venv/
+# docker volumes (optional if you want them on disk)
+volumes/
+# misc
+.env
